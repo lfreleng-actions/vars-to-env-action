@@ -178,7 +178,7 @@ def compile_patterns(text: str, input_name: str) -> list[re.Pattern[str]]:
             continue
         try:
             patterns.append(re.compile(source, re.ASCII))
-        except (re.error, OverflowError) as error:
+        except (re.error, OverflowError, ValueError) as error:
             raise ActionError(
                 f"Invalid regular expression {js_quote(source)} in {input_name}: {error}"
             ) from None
