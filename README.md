@@ -312,6 +312,10 @@ python3 tests/reference/generate.py /tmp/vte/dist/index.js
 The testing workflow runs the unit tests and calls the action itself on
 Linux x64 and arm64, macOS and Windows runners.
 
+The fuzz harnesses exercise environment exports, JavaScript-compatible
+semantics, regular-expression compilation and mask commands. Run one locally
+with Atheris installed, for example `python3 tests/fuzz_export.py -runs=0`.
+
 ## Notes
 
 The behaviour derives from [infovista-opensource/vars-to-env-action] and
