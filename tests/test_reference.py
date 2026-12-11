@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from tests.support import PLACEHOLDER, Result, entry, failure, run_action
+from tests.support import PLACEHOLDER, Result, entry, failure, inputs, run_action
 from vars_to_env.action import Platform
 
 if TYPE_CHECKING:
@@ -105,6 +105,16 @@ DEVIATIONS = {
     ),
     "key-equals": _unsafe_name('"a=b"', '"A=B"', 'contains "="'),
     "key-heredoc": _unsafe_name('"a<<b"', '"A<<B"', 'contains "<<"'),
+    "key-trailing-less-than": _unsafe_name('"a<"', '"A<"', 'ends with "<"'),
+    "export-log-legacy-marker": Deviation(
+        "quoted-export-log-name",
+        Result(
+            0,
+            entry("a##[error]injected", "1"),
+            None,
+            ['Exported envvar -> "a\\u0023\\u0023[error]injected"', ""],
+        ),
+    ),
     "key-nul": _unsafe_name('"a\\u0000b"', '"A\\u0000B"', "contains a NUL character"),
     "include-trailing-comma": Deviation(
         "empty-pattern-entries",
@@ -175,6 +185,30 @@ DEVIATIONS = {
             ["Exported envvar -> A", "Exported envvar -> B", ""],
         ),
     ),
+    "trace-log-excluded-key": Deviation(
+        "quoted-trace-key",
+        Result(
+            0,
+            "",
+            None,
+            [
+                "::debug::Using include list: ^A$",
+                "::debug::Using exclude list: github_token",
+                "::debug::Adding prefix: ",
+                "::debug::Removing prefix: ",
+                "::debug::Override: false",
+                "::debug::Convert: upper",
+                'excluding "x\\n::error::pwn\\u0023\\u0023[error]injected"'
+                + " as not in includelist",
+                "",
+            ],
+        ),
+    ),
+}
+LOCAL_DEVIATIONS = {
+    "export-log-legacy-marker",
+    "key-trailing-less-than",
+    "trace-log-excluded-key",
 }
 
 
@@ -230,7 +264,26 @@ class ReplayTest(unittest.TestCase):
         """No deviation outlives the case it describes."""
         names = [case["name"] for case in load_vectors()["cases"]]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(set(DEVIATIONS) - set(names), set())
+        self.assertEqual(set(DEVIATIONS) - set(names), LOCAL_DEVIATIONS)
+
+    def test_trace_log_key_is_a_documented_deviation(self) -> None:
+        """An excluded key cannot turn an info line into runner commands."""
+        actual = run_action(
+            inputs(
+                '{"x\\n::error::pwn##[error]injected":"1"}',
+                include="^A$",
+                tracelog="true",
+            )
+        )
+        self.assert_deviation(actual, DEVIATIONS["trace-log-excluded-key"])
+        self.assertFalse(any(line.startswith("::error::") for line in actual.stdout))
+        self.assertFalse(any("##[" in line for line in actual.stdout))
+
+    def test_export_log_name_is_a_documented_deviation(self) -> None:
+        """A valid name cannot execute a legacy command through its log line."""
+        actual = run_action(inputs('{"a##[error]injected":"1"}', convert="none"))
+        self.assert_deviation(actual, DEVIATIONS["export-log-legacy-marker"])
+        self.assertFalse(any("##[" in line for line in actual.stdout))
 
     def test_deviations_still_differ(self) -> None:
         """Each deviation describes a result the reference did not produce."""

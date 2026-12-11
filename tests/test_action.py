@@ -248,6 +248,26 @@ class ValidationTest(unittest.TestCase):
         )
         self.assertEqual(result.github_env, entry("X1", "3"))
 
+    def test_name_ending_in_less_than_is_rejected(self) -> None:
+        """A trailing less-than would corrupt the runner's heredoc header."""
+        result = run_action(inputs('{"a<":"1"}'))
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.github_env, "")
+        self.assertIn('the variable name ends with "<"', result.stdout[0])
+
+    def test_incompatible_regex_flags_fail_as_an_action_error(self) -> None:
+        """Python's incompatible inline flags are reported as invalid patterns."""
+        result = run_action(inputs('{"a":"1"}', include="(?u)a"))
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.github_env, "")
+        self.assertEqual(len(result.stdout), 2)
+        self.assertTrue(
+            result.stdout[0].startswith(
+                '::error::Invalid regular expression "(?u)a" in include: '
+            ),
+            result.stdout,
+        )
+
 
 if __name__ == "__main__":
     _ = unittest.main()
