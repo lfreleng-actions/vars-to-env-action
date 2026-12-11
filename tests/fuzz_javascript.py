@@ -27,6 +27,11 @@ from vars_to_env.javascript import (  # noqa: E402
     json_parse,
 )
 
+JS_WHITESPACE = (
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
 JsonValue: TypeAlias = (
     None | bool | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 )
@@ -38,15 +43,37 @@ SEEDS = (
     b"NaN",
     b"1" * 5000,
     b"[" * 240 + b"0" + b"]" * 240,
+    b'{"a":' * 400 + b"0" + b"}" * 400,
     b"1.0\x00-0.0",
     b"\xff",
     b"\xfe",
     b"\xfd",
+    b'["\\ud800\xfe"]',
 )
 
 
 def _reject_constant(name: str) -> None:
     raise ValueError(f"{name} is not valid JSON")
+
+
+def _normalise_surrogate_pairs(text: str) -> str:
+    """Compare equivalent UTF-16 surrogate pairs as the same Unicode scalar."""
+    result: list[str] = []
+    index = 0
+    while index < len(text):
+        first = ord(text[index])
+        if (
+            0xD800 <= first <= 0xDBFF
+            and index + 1 < len(text)
+            and 0xDC00 <= ord(text[index + 1]) <= 0xDFFF
+        ):
+            second = ord(text[index + 1])
+            result.append(chr(0x10000 + ((first - 0xD800) << 10) + second - 0xDC00))
+            index += 2
+        else:
+            result.append(text[index])
+            index += 1
+    return "".join(result)
 
 
 def _strict_json(text: str) -> JsonValue:
@@ -75,12 +102,73 @@ def _same_json(left: JsonValue, right: JsonValue) -> bool:
         elif isinstance(first, dict) and isinstance(second, dict):
             if type(first) is not dict or type(second) is not dict:
                 return False
-            if first.keys() != second.keys():
+            first_items = {
+                _normalise_surrogate_pairs(key): item for key, item in first.items()
+            }
+            second_items = {
+                _normalise_surrogate_pairs(key): item for key, item in second.items()
+            }
+            if first_items.keys() != second_items.keys():
                 return False
-            pending.extend((first[key], second[key]) for key in first)
+            pending.extend((first_items[key], second_items[key]) for key in first_items)
+        elif isinstance(first, str) and isinstance(second, str):
+            if _normalise_surrogate_pairs(first) != _normalise_surrogate_pairs(second):
+                return False
         elif first != second:
             return False
     return True
+
+
+def _same_parsed_json(left: JsonValue, right: JsonValue) -> bool:
+    """Compare parsed JSON values, keeping JSON types and surrogate text exact."""
+    pending: list[tuple[JsonValue, JsonValue]] = [(left, right)]
+    while pending:
+        first, second = pending.pop()
+        if type(first) is not type(second):
+            return False
+        if isinstance(first, list) and isinstance(second, list):
+            if len(first) != len(second):
+                return False
+            pending.extend(zip(first, second, strict=True))
+        elif isinstance(first, dict) and isinstance(second, dict):
+            first_items = {
+                _normalise_surrogate_pairs(key): item for key, item in first.items()
+            }
+            second_items = {
+                _normalise_surrogate_pairs(key): item for key, item in second.items()
+            }
+            if first_items.keys() != second_items.keys():
+                return False
+            pending.extend((first_items[key], second_items[key]) for key in first_items)
+        elif isinstance(first, str) and isinstance(second, str):
+            if _normalise_surrogate_pairs(first) != _normalise_surrogate_pairs(second):
+                return False
+        elif first != second:
+            return False
+    return True
+
+
+def verify_parsed_value(
+    source: str, result: JsonValue | ValueError | RecursionError
+) -> None:
+    """Compare parser success, refusal, and value against strict JSON decoding."""
+    try:
+        expected = cast(
+            JsonValue,
+            json.loads(source, parse_int=float, parse_constant=_reject_constant),
+        )
+    except ValueError as error:
+        if not isinstance(result, (ValueError, RecursionError)):
+            raise AssertionError("invalid JSON was accepted") from error
+        return
+    except RecursionError as error:
+        if isinstance(result, (ValueError, RecursionError)):
+            return
+        raise AssertionError("overly nested JSON was accepted") from error
+    if isinstance(result, (ValueError, RecursionError)):
+        raise AssertionError("valid JSON was refused")
+    if not _same_parsed_json(expected, result):
+        raise AssertionError("parsing changed the JSON value")
 
 
 def verify_quoted_string(source: str, result: str) -> None:
@@ -91,25 +179,42 @@ def verify_quoted_string(source: str, result: str) -> None:
         decoded = cast(object, json.loads(result, parse_constant=_reject_constant))
     except ValueError as error:
         raise AssertionError("string quoting did not produce strict JSON") from error
-    if type(decoded) is not str or decoded != source:
+    if type(decoded) is not str or _normalise_surrogate_pairs(decoded) != (
+        _normalise_surrogate_pairs(source)
+    ):
         raise AssertionError("quoted string did not round-trip exactly")
 
 
-def verify_trimmed_string(result: str) -> None:
-    """Require no ECMAScript whitespace remains at either end of the result."""
-    whitespace = (
-        "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
-        "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-    )
-    if type(result) is not str or (
-        result and (result[0] in whitespace or result[-1] in whitespace)
-    ):
-        raise AssertionError("trim left ECMAScript whitespace at an edge")
+def _reference_trim(text: str) -> str:
+    """Trim the ECMAScript whitespace set without using production helpers."""
+    start = 0
+    end = len(text)
+    while start < end and text[start] in JS_WHITESPACE:
+        start += 1
+    while end > start and text[end - 1] in JS_WHITESPACE:
+        end -= 1
+    return text[start:end]
+
+
+def verify_trimmed_string(source: str, result: str) -> None:
+    """Require exact, idempotent trimming of the original text."""
+    expected = _reference_trim(source)
+    if type(result) is not str or result != expected:
+        raise AssertionError("trim changed or retained source text")
+    if _reference_trim(result) != result:
+        raise AssertionError("trim result was not idempotent")
 
 
 def _has_excessive_nesting(value: JsonValue) -> bool:
-    """Identify structures deep enough to exhaust recursive serializers."""
-    limit = sys.getrecursionlimit() // 2
+    """Account for serializer frames and callers when checking nesting."""
+    # Each nested object retains these recursive frames until its value returns.
+    serializer_frames_per_level = 3
+    # Leave room for the fuzzer or unit-test caller stack.
+    caller_headroom = 32
+    limit = max(
+        1,
+        (sys.getrecursionlimit() - caller_headroom) // serializer_frames_per_level,
+    )
     pending: list[tuple[JsonValue, int]] = [(value, 0)]
     while pending:
         current, depth = pending.pop()
@@ -186,19 +291,21 @@ def fuzz_one_input(data: bytes) -> None:
     """Exercise each documented helper with the same deterministic input."""
     text = _text(data)
     verify_quoted_string(text, js_quote(text))
-    verify_trimmed_string(js_trim(text))
+    verify_trimmed_string(text, js_trim(text))
 
     try:
         value = json_parse(text)
-    except (ValueError, RecursionError):
-        pass
+    except (ValueError, RecursionError) as error:
+        verify_parsed_value(text, error)
     else:
+        verify_parsed_value(text, value)
+        expected = _strict_json(text)
         try:
             serialized = js_stringify(value)
         except RecursionError as error:
-            verify_stringified_value(value, error)
+            verify_stringified_value(expected, error)
         else:
-            verify_stringified_value(value, serialized)
+            verify_stringified_value(expected, serialized)
 
     keys = [
         part.decode("utf-8", errors="surrogateescape") for part in data.split(b"\0")
@@ -215,6 +322,7 @@ def _start_fuzzer() -> None:
     """Start Atheris with literal seeds in a temporary corpus directory."""
     import atheris  # pyright: ignore[reportMissingModuleSource]
 
+    _ = atheris.instrument_all()  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType, reportAttributeAccessIssue]
     with tempfile.TemporaryDirectory() as corpus:
         for index, seed in enumerate(SEEDS):
             _ = Path(corpus, f"seed-{index}").write_bytes(seed)

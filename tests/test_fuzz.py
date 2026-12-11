@@ -11,9 +11,11 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from tests import fuzz_export, fuzz_javascript, fuzz_patterns
 from vars_to_env.action import compile_patterns
+from vars_to_env.javascript import json_parse
 from vars_to_env.workflow import ActionError
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,6 +74,30 @@ class ExportHarnessTest(unittest.TestCase):
                 replace(result, output_file="partial"), payload, scenario
             )
 
+    def test_oracle_rejects_a_malformed_trailing_less_than_header(self) -> None:
+        with self.assertRaises(AssertionError):
+            _ = fuzz_export.read_first_block(
+                "K_<<<ghadelimiter_test\nvalue\nghadelimiter_test\n"
+            )
+
+    def test_oracle_rejects_an_executable_legacy_export_log(self) -> None:
+        result, payload, scenario = fuzz_export.run_case(
+            b"\x00##[error]injected\x00value"
+        )
+        self.assertEqual(scenario, 0)
+        with self.assertRaises(AssertionError):
+            fuzz_export.verify_result(
+                replace(
+                    result,
+                    stdout=result.stdout.replace(
+                        "Exported envvar -> ",
+                        "Exported envvar -> ##[error]injected ",
+                    ),
+                ),
+                payload,
+                scenario,
+            )
+
 
 class JavaScriptHarnessTest(unittest.TestCase):
     """String, parse, key-order and number oracles reject wrong answers."""
@@ -88,11 +114,40 @@ class JavaScriptHarnessTest(unittest.TestCase):
 
     def test_trim_oracle_rejects_untrimmed_text(self) -> None:
         with self.assertRaises(AssertionError):
-            fuzz_javascript.verify_trimmed_string(" padded ")
+            fuzz_javascript.verify_trimmed_string(" padded ", " padded ")
+
+    def test_trim_oracle_rejects_lost_content(self) -> None:
+        with self.assertRaises(AssertionError):
+            fuzz_javascript.verify_trimmed_string(" padded ", "")
+
+    def test_parse_oracle_rejects_accepted_invalid_json(self) -> None:
+        with self.assertRaises(AssertionError):
+            fuzz_javascript.verify_parsed_value("NaN", None)
+
+    def test_parse_oracle_rejects_a_changed_value(self) -> None:
+        with self.assertRaises(AssertionError):
+            fuzz_javascript.verify_parsed_value('{"a":1}', {"a": 2.0})
+
+    def test_parse_oracle_uses_the_production_stack_depth(self) -> None:
+        depth = max(1, sys.getrecursionlimit() - 32)
+        source = "[" * depth + "0" + "]" * depth
+        parsed = json_parse(source)
+        with patch.object(fuzz_javascript, "_strict_json", side_effect=RecursionError):
+            fuzz_javascript.verify_parsed_value(source, parsed)
 
     def test_stringify_oracle_rejects_a_changed_value(self) -> None:
         with self.assertRaises(AssertionError):
             fuzz_javascript.verify_stringified_value("expected", '"wrong"')
+
+    def test_stringify_oracle_detects_in_place_input_mutation(self) -> None:
+        def mutate_and_drop(value: fuzz_javascript.JsonValue) -> str:
+            if type(value) is dict:
+                value.clear()
+            return "{}"
+
+        with patch.object(fuzz_javascript, "js_stringify", mutate_and_drop):
+            with self.assertRaises(AssertionError):
+                fuzz_javascript.fuzz_one_input(b'{"a":1}')
 
     def test_stringify_oracle_rejects_an_unexpected_recursion_error(self) -> None:
         with self.assertRaises(AssertionError):

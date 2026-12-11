@@ -138,6 +138,7 @@ def _start_fuzzer() -> None:
     """Start Atheris with literal seeds in a temporary corpus directory."""
     import atheris  # pyright: ignore[reportMissingModuleSource]
 
+    _ = atheris.instrument_all()  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType, reportAttributeAccessIssue]
     with tempfile.TemporaryDirectory() as corpus:
         for index, seed in enumerate(SEEDS):
             _ = Path(corpus, f"seed-{index}").write_bytes(seed)
