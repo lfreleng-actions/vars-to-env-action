@@ -178,7 +178,7 @@ def compile_patterns(text: str, input_name: str) -> list[re.Pattern[str]]:
             continue
         try:
             patterns.append(re.compile(source, re.ASCII))
-        except (re.error, OverflowError) as error:
+        except (re.error, OverflowError, ValueError) as error:
             raise ActionError(
                 f"Invalid regular expression {js_quote(source)} in {input_name}: {error}"
             ) from None
@@ -232,24 +232,34 @@ def _log_options(result: Plan, options: Options) -> None:
         )
     if options.trace:
         for label, value in _settings(options):
-            result.log("debug", f"{label}: {value}")
+            result.log("debug", f"{label}: {_display_key(value)}")
 
 
 def name_problem(name: str) -> str | None:
     """Describe why a variable name cannot be exported, or return None."""
     if not name:
         return "is empty"
+    if name.endswith("<"):
+        return 'ends with "<"'
     return next((problem for chars, problem in NAME_PROBLEMS if chars in name), None)
+
+
+def _display_key(key: str) -> str:
+    """Keep control characters and workflow markers inert in trace logs."""
+    line_breaks = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    if any(char in key for char in line_breaks) or "##[" in key:
+        return json.dumps(key, ensure_ascii=True).replace("#", "\\u0023")
+    return key
 
 
 def _selected(key: str, options: Options, result: Plan) -> bool:
     if options.include and not any(pattern.search(key) for pattern in options.include):
         if options.trace:
-            result.log("info", f"excluding {key} as not in includelist")
+            result.log("info", f"excluding {_display_key(key)} as not in includelist")
         return False
     if any(pattern.search(key) for pattern in options.exclude):
         if options.trace:
-            result.log("debug", f"excluding {key} as in excludelist")
+            result.log("debug", f"excluding {_display_key(key)} as in excludelist")
         return False
     return True
 
@@ -259,22 +269,27 @@ def _variable_name(key: str, options: Options, result: Plan) -> str:
     if options.remove_prefix and key.startswith(options.remove_prefix):
         name = key[len(options.remove_prefix) :]
         if options.trace:
-            result.log("debug", f"removing prefix from {key}")
-            result.log("debug", f"prefix removal {key} -> {name}")
+            result.log("debug", f"removing prefix from {_display_key(key)}")
+            result.log(
+                "debug", f"prefix removal {_display_key(key)} -> {_display_key(name)}"
+            )
     elif options.prefix:
         name = options.prefix + key
         if options.trace:
-            result.log("debug", f"adding prefix to {key}")
-            result.log("debug", f"prefix add {key} -> {name}")
+            result.log("debug", f"adding prefix to {_display_key(key)}")
+            result.log(
+                "debug", f"prefix add {_display_key(key)} -> {_display_key(name)}"
+            )
     if options.convert == "lower":
         name = name.lower()
     elif options.convert != "none":
         name = name.upper()
     problem = name_problem(name)
     if problem:
-        # js_quote() escapes control characters, so the key cannot break the log line.
+        quoted_key = js_quote(key).replace("#", "\\u0023")
+        quoted_name = js_quote(name).replace("#", "\\u0023")
         raise ActionError(
-            f"Cannot export key {js_quote(key)} as {js_quote(name)}:"
+            f"Cannot export key {quoted_key} as {quoted_name}:"
             + f" the variable name {problem}"
         )
     return name
@@ -302,13 +317,16 @@ def plan(
         name = _variable_name(key, options, result)
         if known.is_set(name):
             if not options.override:
-                result.log("info", f"Skip overwriting secret {name}")
+                result.log("info", f"Skip overwriting secret {_display_key(name)}")
                 continue
-            result.log("warning", f'Will re-write "{name}" environment variable.')
+            result.log(
+                "warning",
+                f'Will re-write "{_display_key(name)}" environment variable.',
+            )
         value = command_value(document[key])
         known.assign(name, value)
         result.exports.append(Export(name, value))
-        result.log("info", f"Exported envvar -> {name}")
+        result.log("info", f"Exported envvar -> {_display_key(name)}")
     return result
 
 
